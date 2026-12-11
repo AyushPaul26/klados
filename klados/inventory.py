@@ -1,0 +1,302 @@
+"""Read Git's worktree registry, including linked checkouts outside the scan root."""
+
+import os
+import re
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+class GitError(RuntimeError):
+    pass
+
+
+def git(path, *args, optional=False):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_OPTIONAL_LOCKS="0",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_NO_REPLACE_OBJECTS="1",
+        LC_ALL="C",
+    )
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "--no-pager",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.untrackedCache=false",
+                "-c",
+                "core.hooksPath=" + os.devnull,
+                "-C",
+                str(path),
+                *args,
+            ],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    except FileNotFoundError:
+        raise GitError("Git is missing. Install Git and check PATH.") from None
+    except subprocess.TimeoutExpired:
+        raise GitError(f"Git timed out in {path}") from None
+    if proc.returncode:
+        if optional and proc.returncode in {1, 128}:
+            return None
+        raise GitError(f"git {args[0]} failed in {path} (exit {proc.returncode})")
+    return os.fsdecode(proc.stdout.removesuffix(b"\n"))
+
+
+def common(path):
+    value = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return Path(value).resolve(strict=True)
+
+
+def discover(root):
+    if not root.is_dir():
+        raise GitError(f"Directory not found: {root}")
+    if (root / ".git").exists() or git(root, "rev-parse", "--git-dir", optional=True):
+        return [root]
+    return sorted(
+        p
+        for p in root.iterdir()
+        if not p.is_symlink() and p.is_dir() and (p / ".git").exists()
+    )
+
+
+def records(value):
+    for entry in value.rstrip("\0").split("\0\0"):
+        fields = {}
+        for line in entry.split("\0"):
+            key, _, data = line.partition(" ")
+            fields[key] = data
+        if not fields.get("worktree"):
+            raise GitError("Invalid Git worktree record")
+        yield fields
+
+
+def base_ref(root, requested):
+    if requested:
+        choices = (
+            [requested]
+            if requested.startswith("refs/")
+            else ["refs/heads/" + requested, "refs/remotes/" + requested]
+        )
+    else:
+        remote = git(
+            root, "symbolic-ref", "-q", "refs/remotes/origin/HEAD", optional=True
+        )
+        choices = [remote] if remote else ["refs/heads/main", "refs/heads/master"]
+    found = []
+    for ref in choices:
+        if (
+            not ref.startswith(("refs/heads/", "refs/remotes/"))
+            or git(root, "check-ref-format", ref, optional=True) is None
+        ):
+            continue
+        sha = git(
+            root, "rev-parse", "--verify", "--quiet", ref + "^{commit}", optional=True
+        )
+        if sha:
+            found.append((ref, sha))
+    return found[0] if len(found) == 1 else (None, None)
+
+
+@dataclass
+class Tree:
+    repo: str
+    path: str
+    branch: str
+    head: str
+    base: str | None
+    base_sha: str | None
+    created: int | None = None
+    last: int | None = None
+    ahead: int | None = None
+    behind: int | None = None
+    staged: int = 0
+    modified: int = 0
+    untracked: int = 0
+    ignored: int = 0
+    blockers: list[str] = field(default_factory=list)
+    merged: bool | None = None
+    candidate: bool = False
+    primary: bool = False
+
+
+def head_times(metadata):
+    # The oldest retained HEAD log entry is an estimate, never a branch commit date.
+    log = metadata / "logs" / "HEAD"
+    if not log.is_file():
+        return None, None
+
+    def stamp(line):
+        match = re.search(rb" (\d+) [+-]\d{4}$", line.partition(b"\t")[0])
+        return int(match[1]) if match else None
+
+    with log.open("rb") as f:
+        first = f.readline()
+        f.seek(max(0, os.fstat(f.fileno()).st_size - 8192))
+        lines = f.readlines()
+    return stamp(first), stamp(lines[-1]) if lines else None
+
+
+def inspect(root, registry, base, record, primary):
+    path = Path(record["worktree"])
+    ref = record.get("branch", "")
+    tree = Tree(
+        str(root),
+        str(path),
+        ref.removeprefix("refs/heads/") or "(detached)",
+        record.get("HEAD", ""),
+        *base,
+        primary=primary,
+    )
+    reasons = tree.blockers
+    if primary:
+        reasons.append("primary")
+    for flag in ("bare", "locked", "prunable"):
+        if flag in record:
+            reasons.append(flag)
+    if not ref:
+        reasons.append("detached")
+    if not tree.base:
+        reasons.append("no base")
+    elif ref == tree.base or (
+        tree.base.startswith("refs/remotes/origin/")
+        and tree.branch == tree.base.removeprefix("refs/remotes/origin/")
+    ):
+        reasons.append("base")
+    if "bare" in record:
+        return tree
+    if not path.is_dir():
+        reasons.append("missing")
+        return tree
+    try:
+        metadata = Path(git(path, "rev-parse", "--absolute-git-dir"))
+        if (
+            path.is_symlink()
+            or not (path / ".git").exists()
+            or common(path) != registry
+            or (
+                not primary
+                and (
+                    metadata.resolve().parent != registry / "worktrees"
+                    or Path((metadata / "gitdir").read_text().rstrip("\n")).resolve()
+                    != (path / ".git").resolve()
+                )
+            )
+        ):
+            reasons.append("mismatched checkout")
+            return tree
+        tree.created, tree.last = head_times(metadata)
+        if tree.head and tree.head.strip("0"):
+            if tree.last is None:
+                tree.last = int(git(path, "show", "-s", "--format=%ct", tree.head))
+            if tree.base_sha:
+                counts = git(
+                    root,
+                    "rev-list",
+                    "--left-right",
+                    "--count",
+                    tree.base_sha + "..." + tree.head,
+                    "--",
+                )
+                tree.behind, tree.ahead = map(int, counts.split())
+                tree.merged = tree.ahead == 0
+                if not tree.merged:
+                    reasons.append("unmerged")
+        else:
+            reasons.append("unborn")
+        if any(
+            (metadata / name).exists()
+            for name in (
+                "MERGE_HEAD",
+                "CHERRY_PICK_HEAD",
+                "REVERT_HEAD",
+                "rebase-merge",
+                "rebase-apply",
+                "sequencer",
+                "BISECT_START",
+                "index.lock",
+            )
+        ):
+            reasons.append("operation")
+        status = git(
+            path,
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--ignore-submodules=none",
+        )
+        for item in status.split("\0"):
+            if not item:
+                continue
+            if item.startswith("??"):
+                tree.untracked += 1
+            elif item.startswith("!!"):
+                tree.ignored += 1
+            else:
+                tree.staged += item[0] != " "
+                tree.modified += item[1] != " "
+        if tree.staged or tree.modified:
+            reasons.append("changes")
+        if tree.untracked:
+            reasons.append("untracked")
+        if tree.ignored:
+            reasons.append("ignored")
+        if not reasons:
+            if (metadata / "logs" / "refs").exists() or (
+                metadata / "refs" / "worktree"
+            ).exists():
+                reasons.append("local refs")
+            if (metadata / "config.worktree").exists():
+                reasons.append("local config")
+            if (registry / "info" / "grafts").exists():
+                reasons.append("grafts")
+            files = git(path, "ls-files", "-v", "--stage", "-z")
+            if any(
+                line and (not line.startswith("H ") or line.startswith("H 160000 "))
+                for line in files.split("\0")
+            ):
+                reasons.append("special index")
+            if path.resolve() in (Path.cwd(), *Path.cwd().parents):
+                reasons.append("in use here")
+    except (OSError, GitError, ValueError):
+        reasons.append("inspection failed")
+    tree.candidate = tree.merged is True and not reasons
+    return tree
+
+
+def scan(root, requested=None):
+    errors = []
+    jobs = []
+    seen = set()
+    for directory in discover(root):
+        try:
+            registry = common(directory)
+            if registry in seen:
+                continue
+            entries = list(
+                records(git(directory, "worktree", "list", "--porcelain", "-z"))
+            )
+            main = Path(entries[0]["worktree"])
+            base = base_ref(directory, requested)
+            seen.add(registry)
+            jobs.extend(
+                (main, registry, base, entry, i == 0) for i, entry in enumerate(entries)
+            )
+        except (OSError, GitError) as exc:
+            errors.append(str(exc))
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        trees = list(pool.map(lambda job: inspect(*job), jobs))
+    return trees, errors

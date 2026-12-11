@@ -1,0 +1,106 @@
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from klados.inventory import records, scan
+
+
+def run(root, *args):
+    return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "empty"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    root = tmp_path / "projects" / "api"
+    root.mkdir(parents=True)
+    run(root, "init", "-b", "main")
+    run(root, "config", "user.name", "Tests")
+    run(root, "config", "user.email", "tests@example.invalid")
+    (root / "file").write_text("first")
+    (root / ".gitignore").write_text("cache/\n")
+    run(root, "add", ".")
+    run(root, "commit", "-m", "initial")
+    linked = tmp_path / "outside tree"
+    run(root, "worktree", "add", "-b", "codex/topic", str(linked))
+    return root, linked
+
+
+def test_discover(repo):
+    root, linked = repo
+    for folder in [root, linked, root.parent]:
+        trees, errors = scan(folder)
+        assert not errors
+        main, tree = trees
+        assert main.primary and not main.candidate
+        assert tree.candidate and tree.merged and tree.created and tree.last
+        assert Path(tree.path).samefile(linked)
+    assert scan(root, "missing")[0][1].merged is None
+
+
+def test_commits(repo):
+    root, linked = repo
+    run(linked, "commit", "--allow-empty", "-m", "more")
+    tree = scan(root)[0][1]
+    assert tree.ahead == 1 and not tree.merged and not tree.candidate
+    run(root, "merge", "--ff-only", "codex/topic")
+    assert scan(root)[0][1].candidate
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "untracked",
+        "ignored",
+        "staged",
+        "modified",
+        "detached",
+        "locked",
+        "missing",
+        "skip",
+        "assume",
+        "operation",
+        "current",
+    ],
+)
+def test_protection(repo, case, monkeypatch):
+    root, linked = repo
+    if case == "untracked":
+        (linked / "new").write_text("keep")
+    if case == "ignored":
+        (linked / "cache").mkdir()
+        (linked / "cache" / "data").touch()
+    if case in ("staged", "modified"):
+        (linked / "file").write_text("keep")
+        if case == "staged":
+            run(linked, "add", "file")
+    if case == "detached":
+        run(linked, "switch", "--detach")
+    if case == "locked":
+        run(root, "worktree", "lock", str(linked))
+    if case == "missing":
+        shutil.rmtree(linked)
+    if case in ("skip", "assume"):
+        run(
+            linked,
+            "update-index",
+            "--skip-worktree" if case == "skip" else "--assume-unchanged",
+            "file",
+        )
+    if case == "operation":
+        (Path(run(linked, "rev-parse", "--absolute-git-dir")) / "MERGE_HEAD").touch()
+    if case == "current":
+        monkeypatch.chdir(linked)
+    t = scan(root)[0][1]
+    assert not t.candidate
+    if case in ("staged", "modified", "ignored", "untracked"):
+        assert getattr(t, case) == 1
+
+
+def test_null_records():
+    assert list(records("worktree /tmp/a b\nrepo\0locked hold\0\0")) == [
+        {"worktree": "/tmp/a b\nrepo", "locked": "hold"}
+    ]
