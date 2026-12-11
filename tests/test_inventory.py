@@ -104,3 +104,59 @@ def test_null_records():
     assert list(records("worktree /tmp/a b\nrepo\0locked hold\0\0")) == [
         {"worktree": "/tmp/a b\nrepo", "locked": "hold"}
     ]
+
+
+def test_portfolio(repo):
+    import json
+
+    from typer.testing import CliRunner
+
+    from klados.cli import app
+
+    root, linked = repo
+    result = CliRunner().invoke(app, [str(root.parent), "--safe", "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["stats"]["candidates"] == 1
+    assert data["worktrees"][0]["branch"] == "codex/topic"
+    for flags in (
+        ["--clean"],
+        ["--stats"],
+        ["--details"],
+        ["--merged"],
+        ["--stale", "--days", "5"],
+    ):
+        result = CliRunner().invoke(app, [str(root), *flags])
+        assert result.exit_code == 0, result.output
+    assert CliRunner().invoke(app, [str(root), "--remove", str(linked)]).exit_code != 0
+    assert linked.exists()
+
+
+@pytest.mark.parametrize("action", ["cancel", "changed", "empty", "remove"])
+def test_remove(repo, action, monkeypatch):
+    from klados import cli
+    from klados.inventory import GitError
+
+    root, linked = repo
+    trees, _ = scan(root)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
+
+    def reply(message):
+        if action == "changed":
+            (linked / "new").touch()
+        if action == "empty":
+            (linked / "extra").mkdir()
+        return str(linked) if action != "cancel" else "no"
+
+    monkeypatch.setattr("builtins.input", reply)
+    with pytest.raises(GitError):
+        cli.remove(root, trees, None)
+    if action == "remove":
+        cli.remove(linked, trees, None)
+        assert not linked.exists()
+        assert run(root, "rev-parse", "codex/topic")
+    else:
+        with pytest.raises(GitError):
+            cli.remove(linked, trees, None)
+        assert linked.exists()

@@ -188,7 +188,12 @@ def inspect(root, registry, base, record, primary):
                 not primary
                 and (
                     metadata.resolve().parent != registry / "worktrees"
-                    or Path((metadata / "gitdir").read_text().rstrip("\n")).resolve()
+                    or (
+                        metadata
+                        / os.fsdecode(
+                            (metadata / "gitdir").read_bytes().removesuffix(b"\n")
+                        )
+                    ).resolve()
                     != (path / ".git").resolve()
                 )
             )
@@ -265,10 +270,16 @@ def inspect(root, registry, base, record, primary):
                 reasons.append("grafts")
             files = git(path, "ls-files", "-v", "--stage", "-z")
             if any(
-                line and (not line.startswith("H ") or line.startswith("H 160000 "))
+                line
+                and (
+                    not line.startswith("H ")
+                    or line.startswith(("H 160000 ", "H 120000 "))
+                )
                 for line in files.split("\0")
             ):
                 reasons.append("special index")
+            if os.path.ismount(path):
+                reasons.append("mount")
             if path.resolve() in (Path.cwd(), *Path.cwd().parents):
                 reasons.append("in use here")
     except (OSError, GitError, ValueError):

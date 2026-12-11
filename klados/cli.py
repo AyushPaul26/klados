@@ -1,0 +1,344 @@
+"""Klados command line."""
+
+import json
+import os
+import sys
+import time
+from collections import Counter
+from dataclasses import asdict
+from datetime import UTC, datetime
+from pathlib import Path
+from unicodedata import category
+
+import typer
+from rich import box
+from rich.console import Console
+from rich.rule import Rule
+from rich.table import Table
+from rich.text import Text
+
+from .inventory import GitError, git, scan
+
+app = typer.Typer(add_completion=False, pretty_exceptions_enable=False)
+
+
+def literal(value):
+    return "".join(
+        c if category(c) not in ("Cc", "Cf", "Cs") else "?" for c in str(value)
+    )
+
+
+def age(stamp, now):
+    if stamp is None:
+        return "—"
+    seconds = max(0, now - stamp)
+    for unit, n in [("d", 86400), ("h", 3600), ("m", 60)]:
+        if seconds >= n:
+            return f"{int(seconds // n)}{unit}"
+    return "now"
+
+
+def date(stamp):
+    return datetime.fromtimestamp(stamp, UTC).strftime("%Y-%m-%d") if stamp else "—"
+
+
+def reason(tree):
+    if tree.candidate:
+        return Text("candidate", "bold green")
+    return Text(", ".join(tree.blockers), "dim" if tree.primary else "yellow")
+
+
+def changes(t):
+    labels = [("S", t.staged), ("M", t.modified), ("?", t.untracked), ("!", t.ignored)]
+    if any(
+        k in t.blockers
+        for k in ["missing", "inspection failed", "bare", "mismatched checkout"]
+    ):
+        return "—"
+    return " ".join(f"{k}{v}" for k, v in labels if v) or "clean"
+
+
+def stats(trees, now, days):
+    return {
+        "repositories": len({t.repo for t in trees}),
+        "worktrees": len(trees),
+        "merged": sum(t.merged is True for t in trees),
+        "unmerged": sum(t.merged is False for t in trees),
+        "candidates": sum(t.candidate for t in trees),
+        "changed": sum(bool(t.modified or t.staged or t.untracked) for t in trees),
+        "stale": sum(
+            t.last is not None and now - t.last >= days * 86400 for t in trees
+        ),
+    }
+
+
+def render(c, trees, now, days=30, detail=False, summary=False, preview=False):
+    s = stats(trees, now, days)
+    c.print()
+    c.print(
+        Text.assemble(
+            ("  klados", "bold cyan"),
+            ("  /  ", "dim"),
+            ("cleanup preview" if preview else "worktree inventory", "bold"),
+            (
+                f"    {s['repositories']} repo{'s' if s['repositories'] != 1 else ''}  ·  {len(trees)} tree{'s' if len(trees) != 1 else ''}",
+                "dim",
+            ),
+        )
+    )
+    c.print(Rule(style="dim"))
+    c.print(
+        Text.assemble(
+            ("  " + str(s["candidates"]), "bold green"),
+            " candidates    ",
+            (str(s["merged"]), "bold cyan"),
+            " merged    ",
+            (str(s["changed"]), "bold yellow"),
+            " changed    ",
+            (str(s["stale"]), "bold"),
+            f" quiet {days}d+",
+        )
+    )
+    if not trees:
+        c.print("  No matching worktrees.", style="dim")
+    elif summary:
+        t = Table(
+            box=box.SIMPLE_HEAD, expand=True, header_style="dim", border_style="dim"
+        )
+        keys = ["worktrees", "merged", "unmerged", "changed", "stale", "candidates"]
+        for label in [
+            "Project",
+            "Trees",
+            "Merged",
+            "Ahead",
+            "Changed",
+            "Quiet",
+            "Candidates",
+        ]:
+            t.add_column(label, justify="left" if label == "Project" else "right")
+        for repo in dict.fromkeys(t.repo for t in trees):
+            counts = stats([r for r in trees if r.repo == repo], now, days)
+            t.add_row(
+                Text(literal(Path(repo).name), style="bold"),
+                *[str(counts[k]) for k in keys],
+            )
+        c.print(t)
+        c.print("  Reasons to keep", style="bold")
+        for k, v in Counter(b for tree in trees for b in tree.blockers).most_common():
+            c.print(
+                Text.assemble(
+                    (f"  {k:<20}", "dim"), ("━" * min(v, 32), "cyan"), f"  {v}"
+                )
+            )
+    else:
+        wide = c.width >= 86
+        table = Table(
+            box=box.SIMPLE_HEAD,
+            expand=True,
+            header_style="dim",
+            border_style="dim",
+            padding=(0, 1),
+            collapse_padding=True,
+        )
+        for col in (
+            ["Project", "Branch"]
+            + (["Created ≈", "HEAD", "↑ / ↓"] if wide else [])
+            + ["Merged", "Files", "Review"]
+        ):
+            table.add_column(col, overflow="fold")
+        for t in trees:
+            merged = (
+                Text("yes", "green")
+                if t.merged
+                else Text("no" if t.merged is False else "—", "dim")
+            )
+            extra = (
+                [
+                    date(t.created),
+                    age(t.last, now),
+                    f"{t.ahead} / {t.behind}" if t.ahead is not None else "—",
+                ]
+                if wide
+                else []
+            )
+            table.add_row(
+                Text(literal(Path(t.repo).name), "bold"),
+                Text(literal(t.branch), "cyan"),
+                *extra,
+                merged,
+                changes(t),
+                reason(t),
+            )
+        c.print(table)
+        if detail or preview:
+            for t in trees:
+                base = (
+                    (t.base or "unknown")
+                    .removeprefix("refs/heads/")
+                    .removeprefix("refs/remotes/")
+                )
+                c.print(
+                    Text.assemble(
+                        ("  " + literal(t.branch), "bold cyan"),
+                        ("  " + literal(t.path), ""),
+                    )
+                )
+                c.print(
+                    Text(
+                        f"  {t.head[:9]}  ·  base {literal(base)}  ·  created ≈ {date(t.created)}  ·  last HEAD {date(t.last)}",
+                        style="dim",
+                    )
+                )
+        elif trees:
+            bases = sorted(
+                {
+                    (t.base or "unknown")
+                    .removeprefix("refs/heads/")
+                    .removeprefix("refs/remotes/")
+                    for t in trees
+                }
+            )
+            c.print(
+                Text(
+                    "  Base · "
+                    + literal(", ".join(bases))
+                    + "    S staged   M modified   ? untracked   ! ignored",
+                    style="dim",
+                )
+            )
+    c.print(Rule(style="dim"))
+    c.print(
+        "  Preview only · nothing removed"
+        if preview
+        else "  Read only  ·  --details for paths  ·  --clean to preview",
+        style="dim",
+    )
+    c.print()
+
+
+def check_contents(path):
+    """Git can overlook empty directories or inaccessible, ignored content."""
+    tracked = set(git(path, "ls-files", "-z").rstrip("\0").split("\0"))
+
+    def fail(error):
+        raise error
+
+    for root, dirs, files in os.walk(path, onerror=fail):
+        folder = Path(root)
+        if folder != path and not dirs and not files:
+            raise GitError("Refusing removal with empty directories.")
+        for name in dirs + files:
+            entry = folder / name
+            relative = entry.relative_to(path).as_posix()
+            if entry.is_symlink() or os.path.ismount(entry):
+                raise GitError("Refusing removal with symlinks or mount points.")
+            if name in files and relative != ".git" and relative not in tracked:
+                raise GitError("Extra files found. Review again.")
+
+
+def remove(target, trees, base):
+    path = target.absolute()
+    match = [t for t in trees if Path(t.path) == path and t.candidate]
+    if len(match) != 1 or not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise GitError(
+            "Removal needs one exact candidate path and an interactive terminal."
+        )
+    chosen = match[0]
+    if literal(path) != str(path):
+        raise GitError("Cannot confirm a path containing control characters.")
+    print(f"Remove {path} at {chosen.head[:12]}? The branch will remain.")
+    if input("Type the full path to confirm: ") != str(path):
+        raise GitError("Cancelled.")
+    fresh, errors = scan(Path(chosen.repo), base)
+    if errors or chosen not in fresh:
+        raise GitError("Worktree or base changed. Review again.")
+    check_contents(path)
+    git(chosen.repo, "worktree", "remove", "--", str(path))
+    print(f"Removed {path}. Branch retained.")
+
+
+@app.command()
+def main(
+    path: Path = typer.Argument(
+        Path("."), help="Repository or parent of repositories."
+    ),
+    base: str = typer.Option(
+        None, help="Compare with this local or remote-tracking branch."
+    ),
+    merged: bool = typer.Option(
+        False, "--merged", help="Only tips reachable from the base."
+    ),
+    safe: bool = typer.Option(False, "--safe", help="Show cleanup candidates only."),
+    stale: bool = typer.Option(False, "--stale", help="Filter by last HEAD activity."),
+    days: int = typer.Option(30, min=1, help="Quiet threshold in days."),
+    details: bool = typer.Option(
+        False, "--details", help="Include paths, dates, bases and commit IDs."
+    ),
+    summary: bool = typer.Option(
+        False, "--stats", help="Group counts and blockers by project."
+    ),
+    clean: bool = typer.Option(
+        False, "--clean", help="Preview candidate paths without removing anything."
+    ),
+    target: Path = typer.Option(
+        None,
+        "--remove",
+        help="Remove a single candidate after interactive confirmation.",
+    ),
+    machine: bool = typer.Option(
+        False, "--json", help="Print a machine-readable inventory."
+    ),
+    no_color: bool = typer.Option(False, "--no-color"),
+):
+    """Review Git worktrees across trusted local repositories. No fetch or automatic deletion."""
+    try:
+        if target and any([machine, clean, summary, safe, stale, merged, details]):
+            raise GitError("Use --remove separately from display and filter options.")
+        if summary and (clean or details):
+            raise GitError("Use --stats separately from --clean or --details.")
+        trees, errors = scan(path.resolve(), base)
+        now = int(time.time())
+        if target:
+            if errors:
+                raise GitError("Incomplete inventory. Scan a single repository.")
+            remove(target, trees, base)
+            return
+        trees = [
+            t
+            for t in trees
+            if (not merged or t.merged)
+            and (not (safe or clean) or t.candidate)
+            and (not stale or (t.last is not None and now - t.last >= days * 86400))
+        ]
+        if machine:
+            typer.echo(
+                json.dumps(
+                    {
+                        "stats": stats(trees, now, days),
+                        "worktrees": [asdict(t) for t in trees],
+                        "errors": errors,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            render(
+                Console(color_system=None if no_color else "auto", highlight=False),
+                trees,
+                now,
+                days,
+                details,
+                summary,
+                clean,
+            )
+            for error in errors:
+                typer.echo(literal(error), err=True)
+        if errors:
+            raise typer.Exit(1)
+    except (GitError, OSError, EOFError) as exc:
+        typer.echo("klados: " + literal(exc), err=True)
+        raise typer.Exit(1) from None
+
+
+if __name__ == "__main__":
+    app()
