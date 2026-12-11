@@ -191,6 +191,8 @@ def render(c, trees, now, days=30, detail=False, summary=False, preview=False):
                         style="dim",
                     )
                 )
+                if not wide and t.ahead is not None:
+                    c.print(f"  {t.ahead} ahead  ·  {t.behind} behind", style="dim")
         elif trees:
             bases = sorted(
                 {

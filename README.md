@@ -58,8 +58,8 @@ Combine filters to narrow the report. Use `--no-color` for plain text. No GitHub
 
 | Column | Meaning |
 | --- | --- |
-| Created ≈ | Oldest retained HEAD reflog entry in UTC. Reflog expiry can make a checkout look younger. A dash means unknown. |
-| HEAD | Time since the last HEAD reflog entry, falling back to the commit date. Quiet defaults to 30 days. Editing a file need not move HEAD. |
+| Created ≈ | Oldest retained HEAD reflog entry in UTC. Reflog expiry can make a checkout look younger. If the log is empty, Klados uses the Git metadata directory's birth time where available. A dash means unknown. |
+| HEAD | Time since the last HEAD reflog entry, falling back to the later of the commit date and estimated creation. Quiet defaults to 30 days. Editing a file need not move HEAD. |
 | ↑ / ↓ | Commits unique to the worktree and commits unique to the base. Widen your terminal to see these columns. |
 | Files | S staged, M modified or deleted, ? untracked, ! ignored. Git may group ignored directories. A path can be both staged and modified. |
 | Review | Why the checkout stays, or a candidate for closer inspection. |

@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -13,6 +14,9 @@ def run(root, *args):
 
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "empty"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     root = tmp_path / "projects" / "api"
@@ -188,3 +192,13 @@ def test_duplicate_checkout(repo):
     root, linked = repo
     run(root, "worktree", "add", "-b", "codex/next", str(root.parent / "next"))
     assert len(scan(root.parent)[0]) == 3
+
+
+def test_expired_reflog(repo):
+    root, linked = repo
+    metadata = Path(run(linked, "rev-parse", "--absolute-git-dir"))
+    run(linked, "reflog", "expire", "--expire=all", "HEAD")
+    tree = scan(root, linked=True)[0][0]
+    birth = getattr(metadata.stat(), "st_birthtime", None)
+    assert tree.created == (int(birth) if birth else None)
+    assert tree.last >= int(run(linked, "show", "-s", "--format=%ct", "HEAD"))

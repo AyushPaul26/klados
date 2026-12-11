@@ -201,9 +201,16 @@ def inspect(root, registry, base, record, primary):
             reasons.append("mismatched checkout")
             return tree
         tree.created, tree.last = head_times(metadata)
+        if tree.created is None:
+            birth = getattr(metadata.stat(), "st_birthtime", None)
+            if birth:
+                tree.created = int(birth)
         if tree.head and tree.head.strip("0"):
             if tree.last is None:
-                tree.last = int(git(path, "show", "-s", "--format=%ct", tree.head))
+                tree.last = max(
+                    tree.created or 0,
+                    int(git(path, "show", "-s", "--format=%ct", tree.head)),
+                )
             if tree.base_sha:
                 counts = git(
                     root,
