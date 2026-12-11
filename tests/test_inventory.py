@@ -160,3 +160,31 @@ def test_remove(repo, action, monkeypatch):
         with pytest.raises(GitError):
             cli.remove(linked, trees, None)
         assert linked.exists()
+
+
+def test_linked_and_remote_base(repo):
+    root, linked = repo
+    run(root, "update-ref", "refs/remotes/origin/trunk", "HEAD")
+    run(root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+    trees, errors = scan(root, linked=True)
+    assert len(trees) == 1 and not errors
+    assert trees[0].base == "refs/remotes/origin/trunk"
+    assert scan(root, "main", True)[0][0].base == "refs/heads/main"
+    assert scan(root, "--all", True)[0][0].base is None
+
+
+def test_nested(repo):
+    root, linked = repo
+    nested = root / "nested"
+    nested.mkdir()
+    assert len(scan(nested)[0]) == 2
+
+
+def test_no_repo(tmp_path):
+    assert scan(tmp_path) == ([], [])
+
+
+def test_duplicate_checkout(repo):
+    root, linked = repo
+    run(root, "worktree", "add", "-b", "codex/next", str(root.parent / "next"))
+    assert len(scan(root.parent)[0]) == 3

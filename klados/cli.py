@@ -45,7 +45,9 @@ def date(stamp):
 def reason(tree):
     if tree.candidate:
         return Text("candidate", "bold green")
-    return Text(", ".join(tree.blockers), "dim" if tree.primary else "yellow")
+    if tree.primary and "inspection failed" not in tree.blockers:
+        return Text("primary", "dim")
+    return Text(", ".join(tree.blockers), "yellow")
 
 
 def changes(t):
@@ -227,12 +229,13 @@ def check_contents(path):
         folder = Path(root)
         if folder != path and not dirs and not files:
             raise GitError("Refusing removal with empty directories.")
+        entries = set(files)
         for name in dirs + files:
             entry = folder / name
             relative = entry.relative_to(path).as_posix()
             if entry.is_symlink() or os.path.ismount(entry):
                 raise GitError("Refusing removal with symlinks or mount points.")
-            if name in files and relative != ".git" and relative not in tracked:
+            if name in entries and relative != ".git" and relative not in tracked:
                 raise GitError("Extra files found. Review again.")
 
 
@@ -253,6 +256,12 @@ def remove(target, trees, base):
     if errors or chosen not in fresh:
         raise GitError("Worktree or base changed. Review again.")
     check_contents(path)
+    if (
+        git(path, "rev-parse", "HEAD") != chosen.head
+        or git(path, "symbolic-ref", "HEAD") != "refs/heads/" + chosen.branch
+        or git(chosen.repo, "rev-parse", "--verify", chosen.base) != chosen.base_sha
+    ):
+        raise GitError("References changed. Review again.")
     git(chosen.repo, "worktree", "remove", "--", str(path))
     print(f"Removed {path}. Branch retained.")
 
@@ -264,6 +273,9 @@ def main(
     ),
     base: str = typer.Option(
         None, help="Compare with this local or remote-tracking branch."
+    ),
+    linked: bool = typer.Option(
+        False, "--linked", help="Only linked checkouts, skipping the primary tree."
     ),
     merged: bool = typer.Option(
         False, "--merged", help="Only tips reachable from the base."
@@ -292,11 +304,13 @@ def main(
 ):
     """Review Git worktrees across trusted local repositories. No fetch or automatic deletion."""
     try:
-        if target and any([machine, clean, summary, safe, stale, merged, details]):
+        if target and any(
+            [machine, clean, summary, safe, stale, merged, details, linked]
+        ):
             raise GitError("Use --remove separately from display and filter options.")
         if summary and (clean or details):
             raise GitError("Use --stats separately from --clean or --details.")
-        trees, errors = scan(path.resolve(), base)
+        trees, errors = scan(path.resolve(), base, linked)
         now = int(time.time())
         if target:
             if errors:

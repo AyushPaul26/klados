@@ -288,7 +288,7 @@ def inspect(root, registry, base, record, primary):
     return tree
 
 
-def scan(root, requested=None):
+def scan(root, requested=None, linked=False):
     errors = []
     jobs = []
     seen = set()
@@ -304,10 +304,15 @@ def scan(root, requested=None):
             base = base_ref(directory, requested)
             seen.add(registry)
             jobs.extend(
-                (main, registry, base, entry, i == 0) for i, entry in enumerate(entries)
+                (main, registry, base, entry, i == 0)
+                for i, entry in enumerate(entries)
+                if i or not linked
             )
         except (OSError, GitError) as exc:
             errors.append(str(exc))
     with ThreadPoolExecutor(max_workers=6) as pool:
         trees = list(pool.map(lambda job: inspect(*job), jobs))
+    for t in trees:
+        if "inspection failed" in t.blockers or "mismatched checkout" in t.blockers:
+            errors.append(f"Incomplete inspection of {t.path}")
     return trees, errors
