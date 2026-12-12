@@ -142,9 +142,16 @@ def head_times(metadata):
 
     with log.open("rb") as f:
         first = f.readline()
-        f.seek(max(0, os.fstat(f.fileno()).st_size - 8192))
-        lines = f.readlines()
-    return stamp(first), stamp(lines[-1]) if lines else None
+        end = os.fstat(f.fileno()).st_size
+        size = 8192
+        # A tail without a preceding newline may start in the middle of an entry.
+        while True:
+            start = max(0, end - size)
+            f.seek(start)
+            _, separator, last = f.read(size).rstrip(b" \t\r\n").rpartition(b"\n")
+            if separator or start == 0:
+                return stamp(first), stamp(last)
+            size *= 2
 
 
 def inspect(root, registry, base, record, primary):
