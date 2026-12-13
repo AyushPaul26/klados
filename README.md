@@ -38,11 +38,12 @@ Alternatively, use `pipx install klados` or `python -m pip install klados` insid
 
 ## Commands
 
-Run Klados inside a repository or pass a directory containing repositories. From a parent directory it checks immediate children with a `.git` entry. Git's registry supplies the linked paths, so they can live anywhere. Each repository is counted once.
+Run Klados inside a repository or pass one or more repositories or project directories. From a parent directory it checks immediate children with a `.git` entry. Git's registry supplies the linked paths, so they can live anywhere. A shared worktree registry is counted once across all roots. A missing root reports an error instead of producing an incomplete report.
 
 | Command | What you see |
 | --- | --- |
 | `klados` | The current repository or the projects in this directory |
+| `klados ~/code ~/sandbox` | One inventory across multiple project directories |
 | `klados ~/code --linked` | Extra worktrees only, skipping primary checkouts |
 | `klados ~/code --stats` | Counts by project and reasons for keeping worktrees |
 | `klados --details` | Paths, commit IDs, base branches and UTC dates |
@@ -77,7 +78,7 @@ klados --clean
 klados --remove "/absolute/path/to/linked-checkout"
 ```
 
-Klados requires an interactive terminal and asks you to type the full path. It checks the worktree and base again before invoking [git worktree remove](https://git-scm.com/docs/git-worktree) without force. It never deletes the branch or runs a bulk prune.
+Klados requires an interactive terminal and asks you to type the full path. Use at most one scan root with `--remove`. It checks the worktree and base again before invoking [git worktree remove](https://git-scm.com/docs/git-worktree) without force. It never deletes the branch or runs a bulk prune.
 
 Primary, detached, locked, missing, unmerged and dirty trees stay protected. Checks also cover ignored content, in-progress Git operations, special index entries and the current working directory. The final filesystem check can reject additional cases such as empty directories and symlinks.
 

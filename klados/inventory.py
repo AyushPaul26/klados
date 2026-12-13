@@ -303,10 +303,14 @@ def inspect(root, registry, base, record, primary):
 
 
 def scan(root, requested=None, linked=False):
+    return scan_many([root], requested, linked)
+
+
+def scan_many(roots, requested=None, linked=False):
     errors = []
     jobs = []
     seen = set()
-    for directory in discover(root):
+    for directory in (directory for root in roots for directory in discover(root)):
         try:
             registry = common(directory)
             if registry in seen:
