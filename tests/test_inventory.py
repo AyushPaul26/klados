@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from klados.inventory import records, scan
+from klados.inventory import head_times, records, scan
 
 
 def run(root, *args):
@@ -102,6 +102,48 @@ def test_protection(repo, case, monkeypatch):
     assert not t.candidate
     if case in ("staged", "modified", "ignored", "untracked"):
         assert getattr(t, case) == 1
+
+
+@pytest.mark.parametrize(
+    ("message", "ending"),
+    [
+        (b"recent", b"\n"),
+        (b"recent", b"\n\r\n\n"),
+        (b"x" * 8192, b"\n"),
+        (b"x" * 16384, b""),
+        (b"x" * 257, b"\n" * 8193),
+    ],
+    ids=["ordinary", "blank-lines", "long", "long-no-newline", "long-blank-tail"],
+)
+def test_head_times_reads_the_last_complete_entry(tmp_path, message, ending):
+    log = tmp_path / "logs" / "HEAD"
+    log.parent.mkdir()
+    actor = b"0" * 40 + b" " + b"1" * 40 + b" Tests <tests@example.invalid> "
+    log.write_bytes(
+        actor
+        + b"1700000000 +0000\tfirst\n"
+        + actor
+        + b"1700000100 -0530\t"
+        + message
+        + ending
+    )
+
+    assert head_times(tmp_path) == (1700000000, 1700000100)
+
+
+@pytest.mark.parametrize("ending", [b"", b"\n"])
+def test_scan_reports_actual_reflog_time_for_a_long_subject(repo, ending):
+    root, linked = repo
+    log = Path(run(linked, "rev-parse", "--absolute-git-dir")) / "logs" / "HEAD"
+    with log.open("ab") as recorded:
+        prefix = b"0" * 40 + b" " + b"1" * 40 + b" Tests <tests@example.invalid> "
+        recorded.write(
+            prefix + b"1800000000 +0000\t" + b"commit: " + b"x" * 8192 + b"\n" + ending
+        )
+
+    tree = next(tree for tree in scan(root)[0] if Path(tree.path) == linked)
+    assert tree.last == 1800000000
+    assert tree.candidate
 
 
 def test_null_records():
