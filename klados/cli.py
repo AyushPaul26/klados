@@ -17,7 +17,7 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
-from .inventory import GitError, git, scan
+from .inventory import GitError, git, scan, scan_many
 
 app = typer.Typer(add_completion=False, pretty_exceptions_enable=False)
 
@@ -270,8 +270,9 @@ def remove(target, trees, base):
 
 @app.command()
 def main(
-    path: Path = typer.Argument(
-        Path("."), help="Repository or parent of repositories."
+    paths: list[Path] = typer.Argument(
+        None,
+        help="Repositories or parents of repositories (default: current directory).",
     ),
     base: str = typer.Option(
         None, help="Compare with this local or remote-tracking branch."
@@ -312,7 +313,10 @@ def main(
             raise GitError("Use --remove separately from display and filter options.")
         if summary and (clean or details):
             raise GitError("Use --stats separately from --clean or --details.")
-        trees, errors = scan(path.resolve(), base, linked)
+        roots = [p.resolve() for p in (paths or [Path(".")])]
+        if target and len(roots) != 1:
+            raise GitError("Use one scan root with --remove.")
+        trees, errors = scan_many(roots, base, linked)
         now = int(time.time())
         if target:
             if errors:

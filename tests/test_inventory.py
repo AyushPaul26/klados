@@ -244,3 +244,83 @@ def test_expired_reflog(repo):
     birth = getattr(metadata.stat(), "st_birthtime", None)
     assert tree.created == (int(birth) if birth else None)
     assert tree.last >= int(run(linked, "show", "-s", "--format=%ct", "HEAD"))
+
+
+def test_multiple_roots_dedupe_worktrees_but_not_independent_clones(repo, tmp_path):
+    import json
+    from itertools import permutations
+
+    from typer.testing import CliRunner
+
+    from klados.cli import app
+
+    root, linked = repo
+    other = tmp_path / "secondary" / root.name
+    other.parent.mkdir()
+    run(tmp_path, "clone", "--quiet", str(root), str(other))
+    origin = "https://example.invalid/shared.git"
+    run(root, "remote", "add", "origin", origin)
+    run(other, "remote", "set-url", "origin", origin)
+    assert run(root, "rev-parse", "HEAD") == run(other, "rev-parse", "HEAD")
+
+    runner = CliRunner()
+    for paths in permutations((root.parent, linked, other.parent, root)):
+        for flags, expected in (
+            ([], {root, linked, other}),
+            (["--linked"], {linked}),
+        ):
+            result = runner.invoke(app, [*(str(p) for p in paths), "--json", *flags])
+            assert result.exit_code == 0, result.output
+            data = json.loads(result.output)
+            assert not data["errors"]
+            rows = [Path(tree["path"]).resolve() for tree in data["worktrees"]]
+            assert len(rows) == len(expected)
+            assert set(rows) == {p.resolve() for p in expected}
+
+
+def test_no_positional_path_still_scans_current_directory(repo, monkeypatch):
+    import json
+
+    from typer.testing import CliRunner
+
+    from klados.cli import app
+
+    root, _ = repo
+    monkeypatch.chdir(root)
+    runner = CliRunner()
+    default = runner.invoke(app, ["--json"])
+    explicit = runner.invoke(app, [".", "--json"])
+    assert default.exit_code == explicit.exit_code == 0
+    assert json.loads(default.output) == json.loads(explicit.output)
+
+
+def test_invalid_root_does_not_look_like_an_empty_inventory(repo, tmp_path):
+    from typer.testing import CliRunner
+
+    from klados.cli import app
+
+    root, _ = repo
+    absent = tmp_path / "absent"
+    result = CliRunner().invoke(app, [str(root), str(absent), "--json"])
+    assert result.exit_code == 1
+    assert "Directory not found" in result.stderr
+    assert not result.stdout
+
+
+def test_remove_requires_a_single_scan_root(repo, monkeypatch):
+    from typer.testing import CliRunner
+
+    from klados import cli
+
+    root, linked = repo
+
+    def unexpected_removal(*args, **kwargs):
+        pytest.fail("multiple roots must not enable removal")
+
+    monkeypatch.setattr(cli, "remove", unexpected_removal)
+    result = CliRunner().invoke(
+        cli.app, [str(root), str(linked), "--remove", str(linked)]
+    )
+    assert result.exit_code == 1
+    assert "one scan root" in result.stderr
+    assert linked.exists()
